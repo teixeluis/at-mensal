@@ -1,0 +1,48 @@
+# Pacote Home Assistant. O envio agendado equivale a confirmar a não emissão.
+shell_command:
+  at_mensal_testar: "python3 /config/at-mensal/at_http.py testar"
+  at_mensal_enviar: "python3 /config/at-mensal/at_http.py enviar --confirmo-nao-emissao"
+
+automation:
+  - id: at_mensal_inexistencia_faturacao
+    alias: "AT mensal — comunicar inexistência de faturação"
+    description: "Dia 1 às 09h00 locais. Executar ações manualmente apenas simula."
+    mode: single
+    triggers:
+      - trigger: time
+        at: "09:00:00"
+        id: horario_mensal
+    conditions:
+      - condition: template
+        value_template: "{{ now().day == 1 }}"
+    actions:
+      # Executar ações ignora as condições. Só o disparo horário pode enviar.
+      - action: >-
+          {{ 'shell_command.at_mensal_enviar'
+             if trigger is defined and trigger.platform | default('') == 'time'
+             and trigger.id | default('') == 'horario_mensal' and now().day == 1
+             else 'shell_command.at_mensal_testar' }}
+        response_variable: resposta
+        continue_on_error: true
+      - variables:
+          resultado: >-
+            {%- set saida = (resposta | default({})).stdout | default('') -%}
+            {{ saida if saida is mapping else saida | from_json({}) if saida is string else {} }}
+      - action: persistent_notification.create
+        data:
+          notification_id: "at_mensal_{{ now().strftime('%Y_%m') }}"
+          title: "AT mensal — inexistência de faturação"
+          message: >-
+            {% set r = resultado if resultado is mapping else {} %}
+            {% set codigo = (resposta | default({})).returncode | default(-1) %}
+            {% if codigo == 0 and r.get('estado') == 'confirmado' %}
+              A AT confirmou o registo de {{ r.mes }} após o envio.
+            {% elif codigo == 0 and r.get('estado') == 'ja_declarado' %}
+              A declaração de {{ r.mes }} já estava registada. Não houve novo envio.
+            {% elif codigo == 0 and r.get('estado') == 'simulacao' %}
+              Simulação de {{ r.mes }} concluída. Nenhuma declaração foi enviada.
+            {% else %}
+              Não foi possível confirmar a operação.
+              {{ r.get('erro', 'Verifica os registos do Home Assistant.') }}
+              Consulta o e-Fatura antes de repetir qualquer envio.
+            {% endif %}

@@ -79,19 +79,23 @@ O cliente consulta o estado antes de enviar e volta a consultá-lo após o envio
 
 ## Agendamento e Home Assistant
 
-O agendamento é externo. Configura o agendador para executar o comando uma vez por mês, por exemplo no dia 1 às 09h00 de Lisboa. O ambiente que executa o processo precisa de acesso ao Python, ao script, às credenciais e a um diretório persistente para o estado.
+O [pacote at_mensal.yaml](home-assistant/at_mensal.yaml) agenda o **envio real no dia 1 às 09h00**, na hora local do Home Assistant. Configura o fuso horário para `Europe/Lisbon`. Cada envio agendado confirma a não emissão no mês anterior. Desativa a automação se deixares de poder confirmar essa declaração.
 
-Exemplo de **simulação** com caminhos absolutos no ambiente de execução. Adapta os caminhos à tua instalação.
+1. Na pasta de configuração do Home Assistant, cria `/config/at-mensal/` e copia para lá `at_http.py` e `credentials.json`. O ficheiro de credenciais deve pertencer ao utilizador que executa o Home Assistant Core e ter permissões `600`. Protege também as cópias de segurança. Mantém `/config/at-mensal/data/` persistente e gravável.
+2. Copia o pacote para `/config/packages/at_mensal.yaml`. Se já usas `packages: !include_dir_named packages`, basta colocar o ficheiro nessa pasta. Caso contrário, inclui o pacote em `configuration.yaml`, dentro da secção `homeassistant` existente. Evita duplicar chaves.
 
-```sh
-python3 /opt/at-mensal/at_http.py testar \
-  --ficheiro /run/secrets/at-mensal.json \
-  --dados /var/lib/at-mensal
-```
+   ```yaml
+   homeassistant:
+     packages:
+       at_mensal: !include packages/at_mensal.yaml
+   ```
 
-Para ativar o envio, substitui `testar` por `enviar --confirmo-nao-emissao`. A confirmação passa a aplicar-se a cada execução. Desativa a automação se começares a emitir documentos. Configura uma notificação para falhas e evita repetições automáticas em caso de dúvida.
+3. Verifica a configuração e reinicia o Home Assistant. **O agendamento fica ativo ao carregar o pacote.** Não mantenhas outro agendador para o mesmo envio.
+4. Abre a automação **AT mensal — comunicar inexistência de faturação** e escolhe **Executar ações**. Este teste manual usa `testar`, mesmo no dia 1. Verifica a notificação persistente. A ação direta `shell_command.at_mensal_enviar` faz um envio real e não deve ser usada para testar.
 
-Sem `--dados`, o cliente usa a pasta `data/` junto ao ficheiro de credenciais. Usa sempre o mesmo diretório privado e persistente, inclusive após recriar um contentor. O cliente guarda um ficheiro por NIF e mês para impedir tentativas duplicadas.
+O comando corre no ambiente do Home Assistant Core. Se o teu diretório de configuração não for `/config`, ajusta os dois comandos no pacote. O script guarda o estado por NIF e mês em `data/` junto das credenciais, a menos que indiques `--dados`.
+
+A automação notifica o resultado no Home Assistant. Se estiver desligado às 09h00 do dia 1, não há recuperação automática. O [shell_command](https://www.home-assistant.io/integrations/shell_command/) tem um limite de 60 segundos. Em caso de interrupção ou erro, consulta o histórico antes de repetir a operação.
 
 ## Resultados e falhas
 
