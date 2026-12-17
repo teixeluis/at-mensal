@@ -168,3 +168,72 @@ class SubmissionTests(unittest.TestCase):
     def test_january(self):
         from datetime import date
         self.assertEqual(at.previous_month(date(2026, 1, 1)), "2025-12")
+
+
+class HistoryTests(unittest.TestCase):
+    html = """<select id="anoFilter"><option value="2025">2025</option>
+        <option value="2026">2026</option></select>
+        <select id="mesFilter"><option value="2000">Outro</option></select>"""
+
+    def setUp(self):
+        import json
+        self.rows = [
+            {"mesAno": "2026/01", "dComunicacao": "2026-02-01 09:00:00",
+             "dEstado": "2026-02-01 10:00:00", "estado": "Anulada"},
+            {"mesAno": "2026/01", "dComunicacao": "2026-02-02 09:00:00",
+             "dEstado": "2026-02-02 09:00:00", "estado": "Registada"},
+            {"mesAno": "2026/02", "dComunicacao": "2026-03-01 09:00:00",
+             "dEstado": "2026-03-01 09:00:00", "estado": "Registada"}]
+        self.data = {"success": True, "linhas": self.rows, "totalElementos": 3}
+
+        def read(client, req):
+            if req == at.HISTORY:
+                return req, self.html
+            self.assertEqual(req.get_method(), "GET")
+            self.assertIn(req.full_url, [at.HISTORY_JSON + "?anoFilter=" + year + "&mesFilter="
+                                         for year in ("2025", "2026")])
+            empty = {"success": True, "totalElementos": 0, "linhas": None}
+            return req.full_url, json.dumps(self.data if "2026" in req.full_url else empty)
+
+        mock = patch("at_http.read_page", side_effect=read)
+        self.read = mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_all(self):
+        result = at.history(None)
+        self.assertEqual(self.read.call_count, 3)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["comunicacoes"][0]["ano_mes_comunicacao"], "2026/02")
+
+    def test_month(self):
+        result = at.history(None, "2026-01")
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["comunicacoes"][1], {
+            "ano_mes_comunicacao": "2026/01", "data_comunicacao": "2026-02-01 09:00:00",
+            "data_situacao": "2026-02-01 10:00:00", "situacao": "Anulada"})
+
+    def test_empty_year(self):
+        self.assertEqual(at.history(None, "2025")["comunicacoes"], [])
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_missing_year(self):
+        with self.assertRaises(at.Stop):
+            at.history(None, "2024")
+
+    def test_incomplete(self):
+        self.data["totalElementos"] = 4
+        with self.assertRaises(at.Stop):
+            at.history(None)
+
+    def test_missing_field(self):
+        del self.rows[0]["estado"]
+        with self.assertRaises(at.Stop):
+            at.history(None)
+
+    def test_invalid_args(self):
+        with self.assertRaises(at.Stop):
+            at.run("consultar", None, period="2025-13")
+        with self.assertRaises(at.Stop):
+            at.run("enviar", None, confirm=True, period="2025")
+        self.read.assert_not_called()

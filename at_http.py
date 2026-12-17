@@ -1,4 +1,4 @@
-"""Comunicação mensal por inexistência de faturação via HTTPS para o mês anterior em Lisboa."""
+"""Consulta de histórico e comunicação mensal por inexistência de faturação via HTTPS."""
 import argparse
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -235,6 +235,75 @@ class Registration(HTMLParser):
         return fields["synchronizerToken"]
 
 
+HISTORY = AT + "/consultarComunicacaoInexistenciaFaturacao.action"
+HISTORY_JSON = AT + "/json/obterComunicacaoInexistenciaFaturacao.action"
+
+
+class YearFilter(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.years = set()
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "select":
+            self.active = data.get("id") == "anoFilter"
+        elif tag == "option" and self.active and "disabled" not in data:
+            year = data.get("value") or ""
+            if re.fullmatch(r"[0-9]{4}", year):
+                self.years.add(year)
+
+    def handle_endtag(self, tag):
+        if tag == "select":
+            self.active = False
+
+
+def history_year(client, year):
+    target = HISTORY_JSON + "?" + urlencode({"anoFilter": year, "mesFilter": ""})
+    req = http.Request(target, headers={"Accept": "application/json", "Referer": HISTORY,
+        "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"})
+    url, body = read_page(client, req)
+    check(url == target, "Redirecionamento inesperado na consulta do histórico.")
+    data = json.loads(body)
+    check(isinstance(data, dict) and data.get("success") is True and not data.get("errors"),
+          f"A AT não confirmou a consulta de {year}.")
+    rows = data.get("linhas")
+    total = data.get("totalElementos")
+    if rows is None and total == 0:
+        rows = []
+    check(isinstance(rows, list) and type(total) is int and len(rows) == total,
+          f"Histórico incompleto para {year}.")
+    for row in rows:
+        check(isinstance(row, dict) and all(key in row for key in
+              ("mesAno", "dComunicacao", "dEstado", "estado"))
+              and re.fullmatch(year + r"/(0[1-9]|1[0-2])", str(row["mesAno"]))
+              and isinstance(row["estado"], str) and row["estado"].strip()
+              and all(row[k] is None or isinstance(row[k], str) for k in ("dComunicacao", "dEstado")),
+              f"Linha de histórico inesperada em {year}.")
+        yield {"ano_mes_comunicacao": row["mesAno"], "data_comunicacao": row["dComunicacao"],
+               "data_situacao": row["dEstado"], "situacao": row["estado"]}
+
+
+def history(client, period=None):
+    url, html = read_page(client, HISTORY)
+    check(url == HISTORY, "A sessão não chegou ao histórico.")
+    page = YearFilter()
+    page.feed(html)
+    page.close()
+    check(page.years, "O portal não apresentou os anos disponíveis.")
+    years = sorted(page.years, reverse=True)
+    if period:
+        check(period[:4] in page.years, "Ano indisponível no portal.")
+        years = [period[:4]]
+    rows = [row for year in years for row in history_year(client, year)]
+    if period and len(period) == 7:
+        rows = [r for r in rows if r["ano_mes_comunicacao"] == period.replace("-", "/")]
+    rows.sort(key=lambda r: (r["ano_mes_comunicacao"], r["data_situacao"] or "",
+                             r["data_comunicacao"] or ""), reverse=True)
+    return {"estado": "historico", "total": len(rows), "comunicacoes": rows}
+
+
 def registered(client, period):
     target = STATUS + "?" + urlencode({MONTH: period})
     req = http.Request(target, headers={"Accept": "application/json", "Referer": URL,
@@ -285,9 +354,12 @@ def monthly(client, html, mode, state_dir, nif, confirm):
     raise Stop(f"Envio tentado para {period}, resultado incerto. Consulta o portal antes de repetir.")
 
 
-def run(mode, path, confirm=False, state_dir=None):
+def run(mode, path, confirm=False, state_dir=None, *, period=None):
+    if period is not None:
+        check(mode == "consultar" and re.fullmatch(r"[0-9]{4}(-(?:0[1-9]|1[0-2]))?", period),
+              "Usa consultar --ano AAAA ou consultar --mes AAAA-MM.")
     check((mode == "enviar" and confirm is True)
-          or (mode in ("publico", "testar", "configurar") and not confirm),
+          or (mode in ("publico", "testar", "configurar", "consultar") and not confirm),
           "Para enviar, usa enviar --confirmo-nao-emissao apenas se a declaração for verdadeira.")
     if mode == "configurar":
         credentials(path, True)
@@ -309,22 +381,31 @@ def run(mode, path, confirm=False, state_dir=None):
     fields.update(credentials(path, False))
     req = http.Request(LOGIN, urlencode(fields).encode(), {"Origin": AUTH, "Referer": url})
     html = finish_login(client, *read_page(client, req), include_html=True)
+    if mode == "consultar":
+        return history(client, period)
     return monthly(client, html, mode, state_dir or path.parent / "data", fields["username"], confirm)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("modo", choices=["configurar", "publico", "testar", "enviar"],
+    parser.add_argument("modo", choices=["configurar", "publico", "consultar", "testar", "enviar"],
                         help="configurar guarda as credenciais, publico verifica o acesso, "
-                             "testar simula e enviar submete com confirmação explícita.")
+                             "consultar lista o histórico, testar simula e enviar submete com confirmação explícita.")
     parser.add_argument("--confirmo-nao-emissao", action="store_true",
                         help="Declaro que não emiti documentos sujeitos a comunicação no mês anterior.")
     parser.add_argument("--dados", type=Path, help="Diretório persistente para evitar reenvios.")
     parser.add_argument("--ficheiro", type=Path, default=Path(__file__).with_name("credentials.json"),
                         help="Ficheiro de credenciais (por omissão, credentials.json junto ao script).")
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument("--ano", metavar="AAAA", help="Consultar um ano de faturação.")
+    filters.add_argument("--mes", metavar="AAAA-MM", help="Consultar um mês de faturação.")
     args = parser.parse_args()
+    period = args.mes if args.mes is not None else args.ano
+    if period is not None and (args.modo != "consultar" or len(period) != (7 if args.mes is not None else 4)):
+        parser.error("Usa consultar --ano AAAA ou consultar --mes AAAA-MM.")
     try:
-        print(json.dumps(run(args.modo, args.ficheiro, args.confirmo_nao_emissao, args.dados), ensure_ascii=False))
+        result = run(args.modo, args.ficheiro, args.confirmo_nao_emissao, args.dados, period=period)
+        print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
         reason = str(error) if isinstance(error, Stop) else type(error).__name__
         if isinstance(error, HTTPError):

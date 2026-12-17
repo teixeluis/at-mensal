@@ -1,6 +1,6 @@
 # AT mensal
 
-Cliente Python para comunicar a inexistência de faturação no [e-Fatura](https://faturas.portaldasfinancas.gov.pt/registarTotaisMensaisForm.action). Usa HTTPS diretamente e cria uma sessão nova em cada execução. O período é sempre o **mês civil anterior em Europe/Lisbon**. Em janeiro trata dezembro do ano anterior.
+Cliente Python para comunicar a inexistência de faturação no [e-Fatura](https://faturas.portaldasfinancas.gov.pt/registarTotaisMensaisForm.action). Usa HTTPS diretamente e cria uma sessão nova em cada execução. Para simular ou enviar, o período é sempre o **mês civil anterior em Europe/Lisbon**. Em janeiro trata dezembro do ano anterior.
 
 O cliente consulta se já existe uma declaração para esse mês. **Não verifica se emitiste documentos.** Só atives o envio automático enquanto puderes confirmar a declaração em todas as execuções. Consulta as [perguntas frequentes da AT](https://info.portaldasfinancas.gov.pt/pt/apoio_contribuinte/questoes_frequentes/pages/faqs-00627.aspx) sobre os documentos abrangidos.
 
@@ -27,6 +27,37 @@ python3 at_http.py configurar
 ```
 
 O comando pede o NIF e a senha e cria `credentials.json` junto ao script. Não substitui ficheiros existentes. A senha fica em texto simples. Mantém o ficheiro fora do controlo de versões e acessível apenas à conta de execução, com permissões `600`. Se o copiares para outra máquina, verifica o proprietário e as permissões no destino.
+
+## Consultar o histórico
+
+A operação `consultar` lê a [consulta de comunicações da AT](https://faturas.portaldasfinancas.gov.pt/consultarComunicacaoInexistenciaFaturacao.action). Não envia nem anula comunicações. Sem filtros percorre todos os anos disponíveis no portal.
+
+```sh
+python3 at_http.py consultar
+python3 at_http.py consultar --ano 2026
+python3 at_http.py consultar --mes 2026-11
+```
+
+O filtro refere-se ao mês de faturação, mesmo que a comunicação tenha sido feita no mês seguinte. Exemplo fictício para novembro de 2026.
+
+```json
+{
+  "estado": "historico",
+  "total": 1,
+  "comunicacoes": [
+    {
+      "ano_mes_comunicacao": "2026/11",
+      "data_comunicacao": "2026-12-01 09:00:00",
+      "data_situacao": "2026-12-01 09:00:00",
+      "situacao": "Registada"
+    }
+  ]
+}
+```
+
+Os registos aparecem por mês de faturação decrescente e, dentro de cada mês, pela data de situação mais recente primeiro. Para validar uma entrega, verifica a `situacao` das linhas do mês. Uma comunicação anulada também pode constar do histórico.
+
+Uma consulta sem resultados devolve `total: 0` e uma lista vazia. Se o ano não estiver disponível ou a AT devolver menos linhas do que o total indicado, o comando devolve erro.
 
 ## Simular sem submeter
 
@@ -70,6 +101,7 @@ O cliente escreve JSON na saída padrão. Uma execução bem-sucedida termina co
 | --- | --- |
 | `formulario_login_identificado` | O formulário público está acessível. |
 | `ficheiro_criado` | As credenciais foram guardadas localmente. |
+| `historico` | Consulta concluída. A lista inclui as situações devolvidas pela AT. |
 | `simulacao` | O formulário foi validado sem envio. |
 | `ja_declarado` | A AT já tem uma declaração para o mês. Não houve novo envio. |
 | `confirmado` | A consulta após o envio confirmou a existência da declaração. |
@@ -84,4 +116,4 @@ O cliente depende dos formulários do portal. Uma alteração da página, um avi
 python3 -m unittest -v test_at_http
 ```
 
-Os testes usam respostas simuladas e dispensam credenciais e acesso à rede. O login e a consulta mensal foram validados no portal. A submissão foi testada apenas com respostas simuladas.
+Os testes usam respostas simuladas e dispensam credenciais e acesso à rede. O login, o histórico e a consulta mensal foram validados no portal. A submissão foi testada apenas com respostas simuladas.
