@@ -1,0 +1,333 @@
+"""Comunicação mensal por inexistência de faturação via HTTPS para o mês anterior em Lisboa."""
+import argparse
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import getpass
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+import urllib.request as http
+from html.parser import HTMLParser
+from http.cookiejar import CookieJar
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urljoin, urlsplit
+
+AT = "https://faturas.portaldasfinancas.gov.pt"
+AUTH = "https://www.acesso.gov.pt"
+FORM = "registarTotaisMensaisForm.action"
+URL = AT + "/" + FORM
+LOGIN = AUTH + "/jsp/submissaoFormularioLogin"
+
+
+class Stop(Exception):
+    pass
+
+
+def check(condition, reason):
+    if not condition:
+        raise Stop(reason)
+
+
+class Redirect(http.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check(urlsplit(newurl).path != "/registarTotaisMensais.action", "Redirecionamento de registo bloqueado.")
+        check(newurl.startswith((AT + "/", AUTH + "/")) and "\\" not in newurl,
+              "Destino inesperado.")
+        check(req.data is None or code in (301, 302, 303), "Reenvio de dados bloqueado.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_page(client, request):
+    with client.open(request, timeout=20) as response:
+        body = response.read(3_000_001)
+        check(len(body) <= 3_000_000, "Resposta demasiado grande.")
+        return response.url, body.decode(response.headers.get_content_charset() or "utf-8", "replace")
+
+
+def login_fields(url, html):
+    check(url.startswith(AUTH + "/jsp/loginRedirectForm.jsp?"), "Página de login inesperada.")
+    def extract(pattern):
+        found = re.findall(pattern, html)
+        check(len(found) == 1, "O formulário de autenticação mudou.")
+        return found[0]
+
+    attrs = json.loads(extract(r'<script[^>]*id="data-attributes"[^>]*>([^<]+)</script>'))
+    check(attrs == {"path": FORM, "partID": "EFPF"}, "Serviço inesperado.")
+    action = extract(r"urlLogin:\s*stringOrNull\('([^']+)'\)")
+    check(urljoin(url, action) == LOGIN and not re.search(r"<base\b", html, re.I),
+          "Destino de autenticação inesperado.")
+    token = extract(r"_csrf:\s*\{\s*parameterName:\s*`_csrf`,\s*token:\s*\x60([\w-]+)\x60")
+    version = extract(r"authVersion:\s*stringOrNull\('(\d+)'\)")
+    return dict(attrs, selectedAuthMethod="N", _csrf=token, authVersion=version)
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.fields = []
+        self.text = []
+        self.skip = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip = True
+        if tag in ("form", "select", "input", "button"):
+            a = dict(attrs)
+            name = a.get("name") or a.get("id") or ""
+            if not re.fullmatch(r"[a-zA-Z_.\[\]-]{1,60}", name):
+                name = ""
+            self.fields.append([tag, name])
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip = False
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.text.append(data)
+
+
+class Forward(HTMLParser):
+    """Lê apenas o formulário de passagem da sessão ao e-Fatura."""
+    def __init__(self):
+        super().__init__()
+        self.active = self.found = False
+        self.values = []
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "form":
+            check(not self.active, "Formulário intermédio inválido.")
+            if data.get("id") == "forwardParticipantForm":
+                check(not self.found and data.get("action") == URL
+                      and (data.get("method") or "").lower() == "post",
+                      "Destino ou método de autenticação inesperado.")
+                self.active = self.found = True
+        elif self.active and tag in ("input", "select", "textarea", "button"):
+            check(tag == "input" and (data.get("type") or "").lower() == "hidden",
+                  "A página requer interação.")
+            name = data.get("name")
+            if name and "disabled" not in data:
+                check(name.lower() != "password", "Credenciais inesperadas.")
+                self.values.append((name, data.get("value") or ""))
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.active = False
+
+
+def finish_login(client, url, html, *, include_html=False):
+    if url.startswith(AUTH + "/"):
+        def flag(key):
+            return bool(re.search(r"\b" + key + r":\s*parseBoolean\('true'\)", html))
+
+        check(not (flag("is2FA") or flag("show2FaModal")), "Segundo fator pendente no portal.")
+        check(not (flag("showFiabilizacaoModal") or flag("showAlertaModal")),
+              "Aviso ou validação pendente no portal.")
+        check(flag("loginSuccess"), "A AT não confirmou o login. Verifica o acesso no portal.")
+        form = Forward()
+        form.feed(html)
+        form.close()
+        check(form.found and not form.active and form.values,
+              "Login confirmado, mas falta o formulário de passagem ao e-Fatura.")
+        request = http.Request(URL, urlencode(form.values).encode(),
+                               {"Origin": AUTH, "Referer": AUTH + "/"})
+        url, html = read_page(client, request)
+        check(url.startswith(AT + "/"), "O e-Fatura não confirmou a sessão recebida.")
+    result = inspect_result(url, html)
+    return html if include_html else result
+
+
+def inspect_result(url, html):
+    check(urlsplit(url)._replace(query="", fragment="").geturl() == URL,
+          "Sessão não confirmada. Verifica no portal se há um passo adicional ou erro de login.")
+    page = Page()
+    page.feed(html)
+    text = " ".join(" ".join(page.text).split())
+    check(re.search(r"inexistência de fac?turação", text, re.I),
+          "O HTML recebido não identifica o formulário mensal.")
+    return {"estado": "pagina_mensal_identificada", "campos_sem_valores": page.fields[:60]}
+
+
+def credentials(path, create):
+    if create:
+        nif = input("NIF: ").strip()
+        check(sys.stdin.isatty(), "Usa um terminal interativo.")
+        password = getpass.getpass("Senha da AT: ")
+        check(re.fullmatch("[0-9]{9}", nif) and password, "Dados incompletos.")
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+            json.dump(dict(nif=nif, password=password), f)
+        return
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        info = os.fstat(f.fileno())
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+              and not info.st_mode & 0o077, "Confirma o proprietário e as permissões 600.")
+        data = json.load(f)
+    check(isinstance(data, dict) and re.fullmatch("[0-9]{9}", str(data.get("nif")))
+          and isinstance(data.get("password"), str) and data["password"], "Credenciais inválidas.")
+    return {"username": str(data["nif"]), "password": data["password"]}
+
+
+SUBMIT = AT + "/registarTotaisMensais.action"
+STATUS = AT + "/json/obterTotaisMensais.action"
+MONTH = "mesAnoTotaisMensais"
+
+
+def previous_month(today=None):
+    today = today or datetime.now(ZoneInfo("Europe/Lisbon")).date()
+    return (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+
+
+class Registration(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.active = self.found = False
+        self.fields = {}
+        self.checkbox = False
+        self.statement = []
+        self.collect = False
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "form":
+            check(not self.active, "Formulário sobreposto.")
+            if data.get("id") == "registarTotaisMensais":
+                check(not self.found and (data.get("method") or "").lower() == "post"
+                      and urljoin(URL, data.get("action") or "") == SUBMIT,
+                      "Formulário de registo inesperado.")
+                self.found = self.active = True
+        if tag != "input":
+            return
+        if data.get("id") == "porDeclararCheckbox":
+            check(not self.checkbox and data.get("type") == "checkbox"
+                  and "disabled" not in data, "Confirmação indisponível.")
+            self.checkbox = self.collect = True
+        elif self.active:
+            name = data.get("name")
+            check(data.get("type") == "hidden" and "disabled" not in data
+                  and name and name not in self.fields, "Campo de registo inesperado.")
+            self.fields[name] = data.get("value") or ""
+
+    def handle_data(self, text):
+        if self.collect and text.strip():
+            self.statement.append(" ".join(text.split()))
+            self.collect = False
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.active = False
+
+    def validate(self):
+        check(self.found and not self.active and self.checkbox and self.statement == [
+            "Declaro que não emiti, no mês indicado, documentos cuja obrigação de comunicação à AT "
+            "esteja prevista no Decreto-Lei n.º 198/2012, de 24 de agosto."],
+            "A declaração de confirmação mudou. Verifica o portal.")
+        fields = self.fields
+        check(set(fields) == {MONTH, "declaracaoContribuinte", "registo", "registarNovo",
+                              "synchronizerToken"}, "Os campos do formulário mudaram.")
+        check(fields["registo"] in ("true", "true/") and fields["registarNovo"] == "true"
+              and not fields[MONTH] and not fields["declaracaoContribuinte"]
+              and fields["synchronizerToken"].strip(), "Estado inicial de registo inesperado.")
+        return fields["synchronizerToken"]
+
+
+def registered(client, period):
+    target = STATUS + "?" + urlencode({MONTH: period})
+    req = http.Request(target, headers={"Accept": "application/json", "Referer": URL,
+        "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"})
+    url, body = read_page(client, req)
+    check(url == target, "Redirecionamento na consulta mensal.")
+    data = json.loads(body)
+    check(isinstance(data, dict) and data.get("success") is True
+          and isinstance(data.get("existeDeclaracaoRegistada"), bool)
+          and data.get(MONTH, period) == period and not data.get("errors"),
+          "A AT não confirmou o estado do mês.")
+    return data["existeDeclaracaoRegistada"]
+
+
+def monthly(client, html, mode, state_dir, nif, confirm):
+    period = previous_month()
+    result = {"mes": period, "envio_tentado": False}
+    if registered(client, period):
+        return dict(result, estado="ja_declarado")
+    form = Registration()
+    form.feed(html)
+    form.close()
+    token = form.validate()
+    state = state_dir / f"{nif}-{period}.txt"
+    check(not state.exists(), "Já houve uma tentativa para este mês. Confirma no portal.")
+    if mode == "testar":
+        return dict(result, estado="simulacao", declaracao=form.statement[0])
+    check(mode == "enviar" and confirm is True, "Falta confirmar a declaração.")
+    fields = {MONTH: period, "declaracaoContribuinte": "true", "registarNovo": "true",
+              "registo": "true", "synchronizerToken": token}
+    req = http.Request(SUBMIT, urlencode(fields).encode(), {"Origin": AT, "Referer": URL})
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(state, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise Stop("Outro processo já reservou este mês.") from None
+    with os.fdopen(fd, "w") as f:
+        f.write("pendente\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        read_page(client, req)
+        if registered(client, period):
+            state.write_text("confirmado\n")
+            return dict(result, estado="confirmado", envio_tentado=True)
+    except Exception:
+        pass
+    raise Stop(f"Envio tentado para {period}, resultado incerto. Consulta o portal antes de repetir.")
+
+
+def run(mode, path, confirm=False, state_dir=None):
+    check((mode == "enviar" and confirm is True)
+          or (mode in ("publico", "testar", "configurar") and not confirm),
+          "Para enviar, usa enviar --confirmo-nao-emissao apenas se a declaração for verdadeira.")
+    if mode == "configurar":
+        credentials(path, True)
+        return {"estado": "ficheiro_criado"}
+    jar = CookieJar()
+    ctx = ssl.create_default_context()
+    # Algumas distribuições de Python não localizam o ficheiro de certificados do sistema.
+    bundle = Path("/etc/ssl/cert.pem")
+    if (not ctx.get_ca_certs() and not ssl.get_default_verify_paths().capath
+            and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ
+            and bundle.is_file()):
+        ctx.load_verify_locations(cafile=str(bundle))
+    client = http.build_opener(Redirect(), http.HTTPCookieProcessor(jar),
+                               http.HTTPSHandler(context=ctx))
+    url, html = read_page(client, URL)
+    fields = login_fields(url, html)
+    if mode == "publico":
+        return {"estado": "formulario_login_identificado", "cookies": len(jar)}
+    fields.update(credentials(path, False))
+    req = http.Request(LOGIN, urlencode(fields).encode(), {"Origin": AUTH, "Referer": url})
+    html = finish_login(client, *read_page(client, req), include_html=True)
+    return monthly(client, html, mode, state_dir or path.parent / "data", fields["username"], confirm)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("modo", choices=["configurar", "publico", "testar", "enviar"],
+                        help="configurar guarda as credenciais, publico verifica o acesso, "
+                             "testar simula e enviar submete com confirmação explícita.")
+    parser.add_argument("--confirmo-nao-emissao", action="store_true",
+                        help="Declaro que não emiti documentos sujeitos a comunicação no mês anterior.")
+    parser.add_argument("--dados", type=Path, help="Diretório persistente para evitar reenvios.")
+    parser.add_argument("--ficheiro", type=Path, default=Path(__file__).with_name("credentials.json"),
+                        help="Ficheiro de credenciais (por omissão, credentials.json junto ao script).")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(run(args.modo, args.ficheiro, args.confirmo_nao_emissao, args.dados), ensure_ascii=False))
+    except Exception as error:
+        reason = str(error) if isinstance(error, Stop) else type(error).__name__
+        if isinstance(error, HTTPError):
+            reason = f"HTTP {error.code}"
+        print(json.dumps({"erro": reason}, ensure_ascii=False))
+        sys.exit(1)
