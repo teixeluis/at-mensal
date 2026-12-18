@@ -2,7 +2,7 @@
 
 Cliente Python para comunicar a inexistência de faturação no [e-Fatura](https://faturas.portaldasfinancas.gov.pt/registarTotaisMensaisForm.action). Usa HTTPS diretamente e cria uma sessão nova em cada execução. Para simular ou enviar, o período é sempre o **mês civil anterior em Europe/Lisbon**. Em janeiro trata dezembro do ano anterior.
 
-O cliente consulta se já existe uma declaração para esse mês. **Não verifica se emitiste documentos.** Só atives o envio automático enquanto puderes confirmar a declaração em todas as execuções. Consulta as [perguntas frequentes da AT](https://info.portaldasfinancas.gov.pt/pt/apoio_contribuinte/questoes_frequentes/pages/faqs-00627.aspx) sobre os documentos abrangidos.
+O cliente consulta as comunicações existentes e os documentos emitidos que estão visíveis no e-Fatura. **Uma consulta vazia não exclui documentos ainda por comunicar ou processar.** Só atives o envio automático enquanto puderes confirmar a declaração em todas as execuções. Consulta as [perguntas frequentes da AT](https://info.portaldasfinancas.gov.pt/pt/apoio_contribuinte/questoes_frequentes/pages/faqs-00627.aspx) sobre os documentos abrangidos.
 
 ## Requisitos
 
@@ -59,13 +59,21 @@ Os registos aparecem por mês de faturação decrescente e, dentro de cada mês,
 
 Uma consulta sem resultados devolve `total: 0` e uma lista vazia. Se o ano não estiver disponível ou a AT devolver menos linhas do que o total indicado, o comando devolve erro.
 
+## Listar faturas emitidas
+
+Consulta a classe Fatura da página [Documentos emitidos](https://faturas.portaldasfinancas.gov.pt/consultarDocumentosEmitente.action). As duas datas são obrigatórias e inclusivas. Para consultar um único dia, usa a mesma data nos dois argumentos.
+
+    python3 at_http.py faturas --inicio 2026-11-01 --fim 2026-11-30
+
+O JSON inclui `inicio`, `fim`, `data_processamento`, `total` e `faturas`. Cada linha inclui número, ATCUD, adquirente, data de emissão, tipo, total, IVA, base tributável e situação. Evita guardar a saída em registos públicos. Se a AT limitar o número de linhas, o comando devolve erro. Divide o intervalo em períodos menores.
+
 ## Simular sem submeter
 
 ```sh
 python3 at_http.py testar
 ```
 
-Este comando autentica-se no portal e consulta o mês. Se não existir uma declaração, verifica o formulário e mostra o texto da confirmação. Não envia nem anula declarações.
+Este comando autentica-se no portal e consulta o mês. Se não existir uma declaração, verifica o formulário e os documentos emitidos antes de mostrar o texto da confirmação. Não envia nem anula declarações.
 
 ## Enviar uma declaração real
 
@@ -75,7 +83,11 @@ A opção `--confirmo-nao-emissao` equivale a assinalar a caixa de confirmação
 python3 at_http.py enviar --confirmo-nao-emissao
 ```
 
-O cliente consulta o estado antes de enviar e volta a consultá-lo após o envio. Se a comunicação já existir, termina sem a repetir. Não recupera meses em atraso.
+O envio consulta primeiro a comunicação do mês anterior. Se já existir, termina com código 1. Caso contrário, consulta todos os dias do mês, incluindo o primeiro e o último. Verifica as três classes da página (faturas, documentos de conferência e recibos), incluindo recibos verdes, sem excluir linhas pela situação. Qualquer registo bloqueia o envio.
+
+Só avança se as três respostas estiverem completas, sem avisos nem erros, com zero linhas e uma data de processamento posterior ao mês. Os pedidos são espaçados por seis segundos. Uma recusa HTTP 429 interrompe a execução sem repetição automática. Após o envio, volta a consultar a comunicação. Não recupera meses em atraso.
+
+Os bloqueios devolvem código 1, `envio_tentado: false`, o mês e o motivo em `erro`. O campo `estado` distingue `ja_declarado`, `faturas_emitidas`, `documentos_emitidos` e `consulta_inconclusiva`. A simulação continua a devolver código 0 se o mês já estiver declarado.
 
 ## Agendamento e Home Assistant
 
@@ -105,6 +117,7 @@ O cliente escreve JSON na saída padrão. Uma execução bem-sucedida termina co
 | --- | --- |
 | `formulario_login_identificado` | O formulário público está acessível. |
 | `ficheiro_criado` | As credenciais foram guardadas localmente. |
+| `faturas` | Consulta de faturas concluída. |
 | `historico` | Consulta concluída. A lista inclui as situações devolvidas pela AT. |
 | `simulacao` | O formulário foi validado sem envio. |
 | `ja_declarado` | A AT já tem uma declaração para o mês. Não houve novo envio. |

@@ -1,6 +1,8 @@
 """Consulta de histórico e comunicação mensal por inexistência de faturação via HTTPS."""
 import argparse
-from datetime import datetime, timedelta
+from calendar import monthrange
+from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from zoneinfo import ZoneInfo
 import getpass
 import json
@@ -13,6 +15,7 @@ import urllib.request as http
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
+from time import sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -318,10 +321,108 @@ def registered(client, period):
     return data["existeDeclaracaoRegistada"]
 
 
+DOCUMENTS = AT + "/consultarDocumentosEmitente.action"
+DOCUMENTS_JSON = AT + "/json/obterDocumentosEmitente.action"
+CLASSES = {"SI": "faturas", "WD": "documentos de conferência", "PY": "recibos"}
+
+
+class Blocked(Stop):
+    def __init__(self, period, code, message):
+        super().__init__(message)
+        self.result = {"mes": period, "estado": code, "envio_tentado": False, "erro": message}
+
+
+def interval(start, end):
+    try:
+        if not all(isinstance(s, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", s)
+                   for s in (start, end)):
+            raise ValueError
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError:
+        raise Stop("Usa faturas --inicio AAAA-MM-DD --fim AAAA-MM-DD com datas válidas.") from None
+    check(first <= last, "A data inicial tem de ser anterior ou igual à final.")
+    return first, last
+
+
+def documents(client, first, last, kind):
+    params = {"numDocumentoFilter": "", "nifAdquirenteFilter": "", "classeDocumentoFilter": kind,
+              "dataInicioFilter": first.isoformat(), "dataFimFilter": last.isoformat(),
+              "semRecibosVerdesFilter": "N"}
+    target = DOCUMENTS_JSON + "?" + urlencode(params)
+    req = http.Request(target, headers={"Accept": "application/json", "Referer": DOCUMENTS,
+        "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"})
+    url, body = read_page(client, req)
+    check(url == target, "Redirecionamento inesperado na consulta de documentos.")
+    data = json.loads(body)
+    check(isinstance(data, dict) and data.get("success") is True and not data.get("errors"),
+          f"A AT não confirmou a consulta de {CLASSES[kind]}.")
+    messages = data.get("messages", {})
+    check(isinstance(messages, dict) and not messages.get("error") and not messages.get("warning"),
+          f"A AT devolveu um aviso na consulta de {CLASSES[kind]}.")
+    rows = data.get("linhas")
+    check(isinstance(rows, list) and all(type(data.get(k)) is int and data[k] == len(rows)
+          for k in ("numElementos", "totalElementos")),
+          f"Consulta de {CLASSES[kind]} incompleta. Reduz o intervalo e verifica o portal.")
+    for row in rows:
+        try:
+            issued = date.fromisoformat(row["dataEmissaoDocumento"][:10])
+        except (KeyError, TypeError, ValueError):
+            raise Stop("A AT devolveu um documento sem data válida.") from None
+        check(first <= issued <= last, "A AT devolveu um documento fora do intervalo.")
+    return rows, data.get("dataProcessamento")
+
+
+def invoices(client, first, last):
+    rows, processed = documents(client, first, last, "SI")
+    result = []
+    for row in rows:
+        check(row.get("numerodocumento"), "Fatura sem número na resposta da AT.")
+        result.append({
+            "numero": row["numerodocumento"], "atcud": row.get("atcud"),
+            "nif_adquirente": row.get("nifAdquirenteInternac") or row.get("nifAdquirente"),
+            "nome_adquirente": row.get("nomeAdquirente"),
+            "data_emissao": row["dataEmissaoDocumento"], "tipo": row.get("tipoDocumentoDesc"),
+            "total": row.get("valorTotal"), "iva": row.get("valorTotalIva"),
+            "base_tributavel": row.get("valorTotalBaseTributavel"),
+            "situacao": row.get("estadoBeneficioDescEmitente")})
+    return {"estado": "faturas", "inicio": first.isoformat(), "fim": last.isoformat(),
+            "data_processamento": processed, "total": len(result), "faturas": result}
+
+
+def ensure_no_documents(client, period):
+    first = date.fromisoformat(period + "-01")
+    last = first.replace(day=monthrange(first.year, first.month)[1])
+    for index, (kind, label) in enumerate(CLASSES.items()):
+        if index:
+            # Espaçar consultas consecutivas. Nunca repetir um pedido recusado.
+            sleep(6)
+        try:
+            rows, processed = documents(client, first, last, kind)
+            if not rows:
+                check(isinstance(processed, str) and date.fromisoformat(processed[:10]) > last,
+                      "Dados da AT sem processamento posterior ao fim do mês.")
+        except (Stop, ValueError, OSError, HTTPException) as exc:
+            detail = str(exc) if isinstance(exc, Stop) else type(exc).__name__
+            if isinstance(exc, HTTPError):
+                detail = f"HTTP {exc.code}"
+            raise Blocked(period, "consulta_inconclusiva",
+                          f"Consulta de {label} inconclusiva para {period}. {detail}") from exc
+        if rows:
+            code = "faturas_emitidas" if kind == "SI" else "documentos_emitidos"
+            raise Blocked(period, code, f"A AT indica {label} em {period}. Total de registos: {len(rows)}.")
+
+
 def monthly(client, html, mode, state_dir, nif, confirm):
     period = previous_month()
     result = {"mes": period, "envio_tentado": False}
-    if registered(client, period):
+    try:
+        existing = registered(client, period)
+    except (Stop, ValueError, OSError, HTTPException) as exc:
+        raise Blocked(period, "consulta_inconclusiva",
+                      f"Não foi possível verificar a comunicação de {period} na AT.") from exc
+    if existing:
+        if mode == "enviar":
+            raise Blocked(period, "ja_declarado", f"A comunicação de {period} já está registada na AT.")
         return dict(result, estado="ja_declarado")
     form = Registration()
     form.feed(html)
@@ -329,6 +430,7 @@ def monthly(client, html, mode, state_dir, nif, confirm):
     token = form.validate()
     state = state_dir / f"{nif}-{period}.txt"
     check(not state.exists(), "Já houve uma tentativa para este mês. Confirma no portal.")
+    ensure_no_documents(client, period)
     if mode == "testar":
         return dict(result, estado="simulacao", declaracao=form.statement[0])
     check(mode == "enviar" and confirm is True, "Falta confirmar a declaração.")
@@ -354,12 +456,16 @@ def monthly(client, html, mode, state_dir, nif, confirm):
     raise Stop(f"Envio tentado para {period}, resultado incerto. Consulta o portal antes de repetir.")
 
 
-def run(mode, path, confirm=False, state_dir=None, *, period=None):
+def run(mode, path, confirm=False, state_dir=None, *, period=None, start=None, end=None):
+    if mode == "faturas":
+        first, last = interval(start, end)
+    else:
+        check(start is None and end is None, "--inicio e --fim só são válidos com faturas.")
     if period is not None:
         check(mode == "consultar" and re.fullmatch(r"[0-9]{4}(-(?:0[1-9]|1[0-2]))?", period),
               "Usa consultar --ano AAAA ou consultar --mes AAAA-MM.")
     check((mode == "enviar" and confirm is True)
-          or (mode in ("publico", "testar", "configurar", "consultar") and not confirm),
+          or (mode in ("publico", "testar", "configurar", "consultar", "faturas") and not confirm),
           "Para enviar, usa enviar --confirmo-nao-emissao apenas se a declaração for verdadeira.")
     if mode == "configurar":
         credentials(path, True)
@@ -381,6 +487,8 @@ def run(mode, path, confirm=False, state_dir=None, *, period=None):
     fields.update(credentials(path, False))
     req = http.Request(LOGIN, urlencode(fields).encode(), {"Origin": AUTH, "Referer": url})
     html = finish_login(client, *read_page(client, req), include_html=True)
+    if mode == "faturas":
+        return invoices(client, first, last)
     if mode == "consultar":
         return history(client, period)
     return monthly(client, html, mode, state_dir or path.parent / "data", fields["username"], confirm)
@@ -388,9 +496,9 @@ def run(mode, path, confirm=False, state_dir=None, *, period=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("modo", choices=["configurar", "publico", "consultar", "testar", "enviar"],
+    parser.add_argument("modo", choices=["configurar", "publico", "consultar", "faturas", "testar", "enviar"],
                         help="configurar guarda as credenciais, publico verifica o acesso, "
-                             "consultar lista o histórico, testar simula e enviar submete com confirmação explícita.")
+                             "consultar lista o histórico, faturas lista as faturas emitidas, testar simula e enviar submete com confirmação explícita.")
     parser.add_argument("--confirmo-nao-emissao", action="store_true",
                         help="Declaro que não emiti documentos sujeitos a comunicação no mês anterior.")
     parser.add_argument("--dados", type=Path, help="Diretório persistente para evitar reenvios.")
@@ -399,13 +507,19 @@ if __name__ == "__main__":
     filters = parser.add_mutually_exclusive_group()
     filters.add_argument("--ano", metavar="AAAA", help="Consultar um ano de faturação.")
     filters.add_argument("--mes", metavar="AAAA-MM", help="Consultar um mês de faturação.")
+    parser.add_argument("--inicio", metavar="AAAA-MM-DD", help="Primeiro dia de emissão, inclusive.")
+    parser.add_argument("--fim", metavar="AAAA-MM-DD", help="Último dia de emissão, inclusive.")
     args = parser.parse_args()
     period = args.mes if args.mes is not None else args.ano
     if period is not None and (args.modo != "consultar" or len(period) != (7 if args.mes is not None else 4)):
         parser.error("Usa consultar --ano AAAA ou consultar --mes AAAA-MM.")
     try:
-        result = run(args.modo, args.ficheiro, args.confirmo_nao_emissao, args.dados, period=period)
+        result = run(args.modo, args.ficheiro, args.confirmo_nao_emissao, args.dados,
+                     period=period, start=args.inicio, end=args.fim)
         print(json.dumps(result, ensure_ascii=False))
+    except Blocked as error:
+        print(json.dumps(error.result, ensure_ascii=False))
+        sys.exit(1)
     except Exception as error:
         reason = str(error) if isinstance(error, Stop) else type(error).__name__
         if isinstance(error, HTTPError):

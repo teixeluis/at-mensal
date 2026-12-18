@@ -99,6 +99,11 @@ class SubmissionTests(unittest.TestCase):
         self.month = at.previous_month()
         self.state = self.directory / f"000000000-{self.month}.txt"
         self.posts = []
+        self.present = None
+        self.overrides = {}
+        pause = patch("at_http.sleep")
+        pause.start()
+        self.addCleanup(pause.stop)
         self.status = [False, True]
         mock = patch("at_http.read_page", side_effect=self.fake)
         mock.start()
@@ -106,6 +111,17 @@ class SubmissionTests(unittest.TestCase):
 
     def fake(self, client, req):
         import json
+        if req.full_url.startswith(at.DOCUMENTS_JSON + "?"):
+            from urllib.parse import parse_qs, urlsplit
+            self.assertEqual(req.get_method(), "GET")
+            self.query = parse_qs(urlsplit(req.full_url).query)
+            rows = []
+            if self.query["classeDocumentoFilter"] == [self.present]:
+                rows.append({"dataEmissaoDocumento": self.query["dataInicioFilter"][0],
+                             "numerodocumento": "FT 01"})
+            data = dict(success=True, linhas=rows, numElementos=len(rows), totalElementos=len(rows),
+                        dataProcessamento="2099-01-01 00:00:00")
+            return req.full_url, json.dumps({**data, **self.overrides})
         if req.get_method() == "GET":
             self.assertEqual(req.full_url, at.STATUS + "?mesAnoTotaisMensais=" + self.month)
             return req.full_url, json.dumps({"success": True, "existeDeclaracaoRegistada": self.status.pop(0)})
@@ -122,7 +138,10 @@ class SubmissionTests(unittest.TestCase):
 
     def test_existing(self):
         self.status = [True]
-        self.assertEqual(self.execute()["estado"], "ja_declarado")
+        with self.assertRaises(at.Blocked) as caught:
+            self.execute()
+        self.assertEqual(caught.exception.result["estado"], "ja_declarado")
+        self.assertFalse(self.state.exists())
         self.assertFalse(self.posts)
 
     def test_send(self):
@@ -164,6 +183,61 @@ class SubmissionTests(unittest.TestCase):
                 at.monthly(None, self.html.replace(old, "unexpected"), "enviar",
                            self.directory, "000000000", True)
         self.assertFalse(self.posts)
+
+    def test_documents_block_send(self):
+        for kind in at.CLASSES:
+            self.status = [False]
+            self.present = kind
+            with self.assertRaises(at.Blocked) as caught:
+                self.execute()
+            self.assertEqual(caught.exception.result["estado"],
+                             "faturas_emitidas" if kind == "SI" else "documentos_emitidos")
+            self.assertFalse(self.posts)
+            self.assertFalse(self.state.exists())
+
+    def test_incomplete_blocks_send(self):
+        for invalid in ({"success": False}, {"totalElementos": 1}, {"linhas": None},
+                        {"dataProcessamento": self.month + "-01 00:00:00"},
+                        {"messages": {"warning": ["aviso"]}}, {"numElementos": False}):
+            self.status = [False]
+            self.overrides = invalid
+            with self.assertRaises(at.Blocked) as caught:
+                self.execute()
+            self.assertEqual(caught.exception.result["estado"], "consulta_inconclusiva")
+            self.assertFalse(self.posts)
+            self.assertFalse(self.state.exists())
+
+    def test_rate_limit(self):
+        with patch("at_http.documents", side_effect=at.HTTPError("", 429, "", {}, None)):
+            with self.assertRaisesRegex(at.Blocked, "HTTP 429"):
+                self.execute()
+        self.assertFalse(self.posts)
+        self.assertFalse(self.state.exists())
+
+    def test_february(self):
+        with patch("at_http.documents", return_value=([], "2024-03-01 09:00:00")) as get:
+            at.ensure_no_documents(None, "2024-02")
+        self.assertEqual([c.args[3] for c in get.call_args_list], ["SI", "WD", "PY"])
+        for c in get.call_args_list:
+            self.assertEqual(c.args[1:3], at.interval("2024-02-01", "2024-02-29"))
+
+    def test_invoice_list(self):
+        self.present = "SI"
+        first, last = at.interval("2025-12-30", "2026-01-02")
+        result = at.invoices(None, first, last)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["faturas"][0]["numero"], "FT 01")
+        self.assertEqual(result["faturas"][0]["data_emissao"], "2025-12-30")
+        self.assertEqual(self.query["dataFimFilter"], ["2026-01-02"])
+        self.assertEqual(self.query["semRecibosVerdesFilter"], ["N"])
+
+    def test_bad_dates(self):
+        for start, end in [(None, None), ("2025-02-29", "2025-03-01"),
+                           ("2025-12-01", "2025-11-30")]:
+            with self.assertRaises(at.Stop):
+                at.run("faturas", None, start=start, end=end)
+        with self.assertRaises(at.Stop):
+            at.run("enviar", None, True, start="2025-12-01")
 
     def test_january(self):
         from datetime import date

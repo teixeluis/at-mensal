@@ -37,8 +37,10 @@ automation:
             {% set codigo = (resposta | default({})).returncode | default(-1) %}
             {% if codigo == 0 and r.get('estado') == 'confirmado' %}
               A AT confirmou o registo de {{ r.mes }} após o envio.
-            {% elif codigo == 0 and r.get('estado') == 'ja_declarado' %}
+            {% elif r.get('estado') == 'ja_declarado' %}
               A declaração de {{ r.mes }} já estava registada. Não houve novo envio.
+            {% elif r.get('estado') in ['faturas_emitidas', 'documentos_emitidos', 'consulta_inconclusiva'] %}
+              {{ r.erro }} Nenhuma declaração foi enviada. Verifica o e-Fatura.
             {% elif codigo == 0 and r.get('estado') == 'simulacao' %}
               Simulação de {{ r.mes }} concluída. Nenhuma declaração foi enviada.
             {% else %}
